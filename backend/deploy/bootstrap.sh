@@ -10,13 +10,13 @@
 #
 # What it does:
 #   1. Creates a 2 GB swap file (OOM safety net for t3.micro)
-#   2. Installs Python 3.11, nginx, certbot, git, AWS CLI
+#   2. Installs Python 3.11, nginx, git, AWS CLI, and cloudflared
 #   3. Clones (or updates) the repo
 #   4. Creates a venv and installs requirements
-#   5. Installs SSM env fetcher, the app systemd service, and nginx config
+#   5. Installs SSM env fetchers, systemd services, cloudflared units, and nginx config
 #   6. Installs and starts the CloudWatch agent (metrics + nginx logs)
 #   7. Starts services if SSM parameters/IAM are ready
-#   8. Prints next steps (SSM parameters + certbot)
+#   8. Prints next steps (SSM parameters + tunnel token)
 #
 # It is idempotent — safe to re-run.
 
@@ -52,7 +52,9 @@ echo "vm.swappiness=${SWAPPINESS}" | sudo tee /etc/sysctl.d/99-swappiness.conf
 
 echo "==> Installing system packages"
 sudo dnf update -y
-sudo dnf install -y python3.11 nginx certbot python3-certbot-nginx git awscli-2
+sudo dnf install -y python3.11 nginx git awscli-2
+curl -fsSL https://pkg.cloudflare.com/cloudflared.repo | sudo tee /etc/yum.repos.d/cloudflared.repo
+sudo dnf install -y cloudflared
 
 echo "==> Cloning / updating repo"
 if [ -d "${REPO_DIR}/.git" ]; then
@@ -72,12 +74,19 @@ echo "==> Installing systemd service"
 chmod +x "${BACKEND_DIR}/deploy/fetch-env.sh"
 sudo cp "${BACKEND_DIR}/deploy/stock-market.service" /etc/systemd/system/stock-market.service
 sudo cp "${BACKEND_DIR}/deploy/stock-market-env.service" /etc/systemd/system/stock-market-env.service
+sudo install -d -m 700 -o root -g root /etc/cloudflared
+sudo install -m 700 -o root -g root \
+  "${BACKEND_DIR}/deploy/fetch-env.sh" /usr/local/sbin/fetch-cloudflared-env.sh
+sudo cp "${BACKEND_DIR}/deploy/cloudflared-env.service" /etc/systemd/system/cloudflared-env.service
+sudo cp "${BACKEND_DIR}/deploy/cloudflared.service" /etc/systemd/system/cloudflared.service
 sudo systemctl daemon-reload
 sudo systemctl enable stock-market-env
 sudo systemctl enable stock-market
+sudo systemctl enable cloudflared-env
+sudo systemctl enable cloudflared
 
 echo "==> Installing nginx config"
-sudo cp "${BACKEND_DIR}/deploy/nginx.conf" /etc/nginx/conf.d/api.conf
+sudo cp "${BACKEND_DIR}/deploy/nginx.conf" /etc/nginx/conf.d/api-localhost.conf
 sudo nginx -t
 sudo systemctl enable nginx
 
@@ -103,6 +112,13 @@ else
   echo "       Then run: sudo systemctl restart stock-market"
 fi
 sudo systemctl restart nginx
+if sudo systemctl start cloudflared-env; then
+  sudo systemctl restart cloudflared
+else
+  echo "    !! Could not fetch Cloudflare Tunnel token from SSM Parameter Store."
+  echo "       Ensure the EC2 IAM role can read /stock-market/cloudflared/* and TUNNEL_TOKEN exists."
+  echo "       Then run: sudo systemctl restart cloudflared-env cloudflared"
+fi
 
 cat <<EOF
 
@@ -122,15 +138,17 @@ Remaining manual steps:
    sudo systemctl restart stock-market-env
    sudo systemctl restart stock-market
 
-2) Ensure DNS A record points to this instance's Elastic IP:
-   ${DOMAIN} -> <Elastic IP>
+2) Store the Cloudflare Tunnel token in SSM Parameter Store:
 
-3) Obtain the TLS certificate (after DNS propagates):
-   sudo certbot --nginx -d ${DOMAIN}
+   /stock-market/cloudflared/TUNNEL_TOKEN    SecureString
 
-4) Verify:
+   Then start the tunnel:
+   sudo systemctl restart cloudflared-env cloudflared
+
+3) Point ${DOMAIN} at the tunnel public hostname, then verify:
    curl https://${DOMAIN}/health
    sudo systemctl status stock-market
+   sudo systemctl status cloudflared
    sudo journalctl -u stock-market -f
 ==============================================================
 EOF

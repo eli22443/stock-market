@@ -1,0 +1,23 @@
+[Unit]
+Description=Fetch Cloudflare Tunnel token from SSM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Group=root
+Environment=AWS_REGION=eu-north-1
+Environment=SSM_PATH=/stock-market/cloudflared/
+Environment=ENV_FILE=/etc/cloudflared/tunnel.env
+ExecStart=/usr/local/sbin/fetch-cloudflared-env.sh
+ExecStartPost=/bin/chmod 700 /etc/cloudflared
+ExecStartPost=/bin/chown root:root /etc/cloudflared/tunnel.env
+ExecStartPost=/bin/chmod 600 /etc/cloudflared/tunnel.env
+ExecStartPost=/bin/bash -c 'set -euo pipefail; set -a; source /etc/cloudflared/tunnel.env; set +a; trimmed="$${TUNNEL_TOKEN-}"; trimmed="$${trimmed//[[:space:]]/}"; if [ -z "$${trimmed}" ]; then echo "TUNNEL_TOKEN is missing or empty" >&2; exit 1; fi'
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

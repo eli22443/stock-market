@@ -1,0 +1,19 @@
+[Unit]
+Description=Cloudflare Tunnel
+After=network-online.target nginx.service cloudflared-env.service
+Wants=network-online.target nginx.service
+Requires=cloudflared-env.service
+
+[Service]
+Type=notify
+TimeoutStartSec=0
+EnvironmentFile=/etc/cloudflared/tunnel.env
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cloudflared
+
+[Install]
+WantedBy=multi-user.target
