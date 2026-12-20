@@ -15,7 +15,7 @@ ExecStart=/usr/local/sbin/fetch-cloudflared-env.sh
 ExecStartPost=/bin/chmod 700 /etc/cloudflared
 ExecStartPost=/bin/chown root:root /etc/cloudflared/tunnel.env
 ExecStartPost=/bin/chmod 600 /etc/cloudflared/tunnel.env
-ExecStartPost=/bin/bash -c 'set -euo pipefail; set -a; source /etc/cloudflared/tunnel.env; set +a; trimmed="$${TUNNEL_TOKEN-}"; trimmed="$${trimmed//[[:space:]]/}"; if [ -z "$${trimmed}" ]; then echo "TUNNEL_TOKEN is missing or empty" >&2; exit 1; fi'
+ExecStartPost=/usr/bin/python3 -c "import sys; from pathlib import Path; p=Path('/etc/cloudflared/tunnel.env'); q=chr(34); token=None; lines=p.read_text(encoding='utf-8').splitlines() if p.is_file() else []; token=next((ln.split('=',1)[1] for ln in lines if ln.startswith('TUNNEL_TOKEN=')), None); token=(token[1:-1] if token is not None and len(token)>=2 and token[0]==q and token[-1]==q else token); sys.exit(0) if token is not None and token.strip() else (sys.stderr.write('TUNNEL_TOKEN is missing or empty\n'), sys.exit(1))"
 Restart=on-failure
 RestartSec=5s
 
