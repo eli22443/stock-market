@@ -1,6 +1,26 @@
 # IAM for GitHub Actions + SSM Deploys
 
-This setup lets GitHub Actions deploy to EC2 without SSH keys or long-lived AWS access keys.
+This setup lets GitHub Actions deploy to EC2 without SSH keys or long-lived AWS access keys. The GitHub OIDC deploy path is unchanged by the Cloudflare Tunnel migration.
+
+The EC2 instance role also reads two SSM paths: application secrets under `/stock-market/prod/*`, and the tunnel token under `/stock-market/cloudflared/*`.
+
+## Live production IAM
+
+These names and attachments are what the account currently uses:
+
+| Item | Live value |
+|------|------------|
+| GitHub OIDC provider | `token.actions.githubusercontent.com` |
+| GitHub deploy role | `github-actions-deploy-role` |
+| GitHub trust | `repo:eli22443/stock-market:ref:refs/heads/master` |
+| GitHub inline policy | `deployment-permissions` |
+| EC2 instance role / profile | `stock-market-ec2-role` |
+| EC2 managed policies | `AmazonSSMManagedInstanceCore`, `CloudWatchAgentServerPolicy` |
+| EC2 inline policy | `read-params` |
+
+Live `read-params` already allows `ssm:GetParameter`, `ssm:GetParameters`, and `ssm:GetParametersByPath` on both `/stock-market/prod/*` and `/stock-market/cloudflared/*`.
+
+Live `deployment-permissions` allows `ssm:SendCommand`, `ssm:GetCommandInvocation`, `ssm:ListCommandInvocations`, and `ec2:DescribeInstances` on `*`. The JSON templates in this directory are the tighter recommended policies for a new setup: GitHub `SendCommand` scoped to the instance and `AWS-RunShellScript`, plus `ssm:ListCommands`.
 
 ## Files
 
@@ -8,7 +28,7 @@ This setup lets GitHub Actions deploy to EC2 without SSH keys or long-lived AWS 
 |------|---------|
 | `github-actions-trust.json` | Trust policy for GitHub OIDC (`eli22443/stock-market`, branch `master`) |
 | `github-actions-permissions.json` | Inline policy for the GitHub role to call SSM Run Command |
-| `ec2-instance-permissions.json` | Inline policy for the EC2 role to read `/stock-market/prod/*` parameters |
+| `ec2-instance-permissions.json` | Inline policy for the EC2 role to read `/stock-market/prod/*` and `/stock-market/cloudflared/*` |
 
 Replace placeholders in the IAM JSON files before applying:
 
@@ -42,7 +62,7 @@ aws iam create-role \
 
 aws iam put-role-policy \
   --role-name github-actions-deploy-role \
-  --policy-name stock-market-ssm-deploy \
+  --policy-name deployment-permissions \
   --policy-document file://backend/deploy/iam/github-actions-permissions.json
 ```
 
@@ -55,6 +75,8 @@ aws iam get-role \
   --output text
 ```
 
+The GitHub role still only needs SSM Run Command and instance describe permissions. It does not read application secrets or the tunnel token.
+
 ### 3. Configure EC2 instance role
 
 Attach these managed policies to the EC2 instance role:
@@ -62,14 +84,19 @@ Attach these managed policies to the EC2 instance role:
 - `AmazonSSMManagedInstanceCore` (SSM Run Command + agent)
 - `CloudWatchAgentServerPolicy` (lets the CloudWatch agent publish metrics + logs)
 
-Add the inline policy from `ec2-instance-permissions.json` to the EC2 instance role:
+Add the inline policy from `ec2-instance-permissions.json` to the EC2 instance role. The policy grants `ssm:GetParameter`, `ssm:GetParameters`, and `ssm:GetParametersByPath` on:
+
+- `parameter/stock-market/prod/*` — FastAPI environment (`stock-market-env.service`)
+- `parameter/stock-market/cloudflared/*` — tunnel token (`cloudflared-env.service`)
 
 ```bash
 aws iam put-role-policy \
   --role-name stock-market-ec2-role \
-  --policy-name stock-market-read-ssm-params \
+  --policy-name read-params \
   --policy-document file://backend/deploy/iam/ec2-instance-permissions.json
 ```
+
+The live `read-params` policy already includes `/stock-market/cloudflared/*`. If a role still has an older inline policy that only lists `/stock-market/prod/*`, replace it with the current template so `cloudflared-env.service` can fetch `TUNNEL_TOKEN`.
 
 Attach the role to the running EC2 instance if it does not already have it:
 
@@ -79,6 +106,8 @@ aws ec2 associate-iam-instance-profile \
   --instance-id <EC2_INSTANCE_ID> \
   --iam-instance-profile Name=stock-market-ec2-role
 ```
+
+The instance role does not need permission to manage Cloudflare, security groups, or Elastic IPs. Those stay operator tasks.
 
 ## GitHub repository variables
 
@@ -93,6 +122,8 @@ Set these in GitHub:
 | `EC2_INSTANCE_ID` | Target EC2 instance id (e.g. `i-...`) |
 
 Set these at repository level or under the workflow `production` environment. The workflow reads them via `${{ vars.* }}` — do not commit account IDs or instance IDs into the repo.
+
+GitHub Actions variables, the OIDC trust policy, and the deploy workflow are the same as before the tunnel cutover.
 
 ## Verify SSM before using CI/CD
 
@@ -112,3 +143,13 @@ If this command does not reach the instance, check:
 - SSM Agent is running on EC2
 - The instance has outbound internet access
 - The GitHub role policy uses the correct instance ARN/account id
+
+After the tunnel is live, also confirm the instance role can read the tunnel path (the command output must not include the token value):
+
+```bash
+aws ssm send-command \
+  --region "$AWS_REGION" \
+  --document-name AWS-RunShellScript \
+  --instance-ids "$EC2_INSTANCE_ID" \
+  --parameters 'commands=["systemctl is-active cloudflared-env cloudflared"]'
+```
